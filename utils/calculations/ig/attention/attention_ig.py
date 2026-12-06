@@ -413,20 +413,36 @@ def compute_attention_ig_global_analysis_multi_layer(
         Dict[int, Dict]: 各レイヤーのIG値（layer_idx -> {"ig_values": List[float], ...}）
     """
     try:
-        # 最初のレイヤーで埋め込みを抽出（全レイヤーで同じ入力を使用）
-        # 注意: 理論的には各レイヤーで異なる入力が必要だが、現在の実装では簡略化
+        # 各層 l の入力 z^(l) = hidden_states[l] を層ごとに取る（2026-12-06 修正）。
+        # 以前は hidden[layer_indices[0]] を 1 つだけ取って全層に渡していたため、
+        # 層を束ねて呼ぶと層 1 以降が hidden[0] の上で計算されていた（落とし穴 #34）。
         if not layer_indices:
             return {}
 
         first_layer_idx = layer_indices[0]
 
-        input_embeddings, attention_mask, token_type_ids = _extract_embeddings_fast(
-            bert_model=bert_model,
-            inputs=inputs,
-            layer_idx=first_layer_idx,
-            debug=debug,
-            cached_hidden_states=cached_hidden_states,
-        )
+        if input_type == "z" and input_is_layer_hidden:
+            layer_input_embeddings, attention_mask, token_type_ids = (
+                _extract_layer_inputs(
+                    bert_model=bert_model,
+                    inputs=inputs,
+                    layer_indices=layer_indices,
+                    debug=debug,
+                    cached_hidden_states=cached_hidden_states,
+                )
+            )
+            input_embeddings = layer_input_embeddings[first_layer_idx]
+        else:
+            # input_type="v" と旧挙動（input_is_layer_hidden=False）は、入力に位置埋め込みを
+            # 足し直して層 0..l を通し直す経路なので、従来どおり 1 つの入力を渡す。
+            layer_input_embeddings = None
+            input_embeddings, attention_mask, token_type_ids = _extract_embeddings_fast(
+                bert_model=bert_model,
+                inputs=inputs,
+                layer_idx=first_layer_idx,
+                debug=debug,
+                cached_hidden_states=cached_hidden_states,
+            )
 
         # 複数レイヤーを一度に処理（Captum版または直接計算版）
         # 単一トークンの場合はリストに変換してから処理
@@ -444,6 +460,7 @@ def compute_attention_ig_global_analysis_multi_layer(
                 input_type=input_type,
                 use_direct_computation=use_direct_computation,
                 input_is_layer_hidden=input_is_layer_hidden,
+                layer_input_embeddings=layer_input_embeddings,
             )
         )
 
@@ -482,6 +499,7 @@ def _compute_attention_all_tokens_ig_vectorized_multi_layer_multi_token(
     input_type: str = "z",  # "z": 入力埋め込み, "v": Valueベクトル
     use_direct_computation: bool = True,  # 直接計算を使用するか（input_type="v"の場合）
     input_is_layer_hidden: bool = True,
+    layer_input_embeddings: Optional[Dict[int, torch.Tensor]] = None,
 ) -> Dict[int, Dict[int, List[float]]]:
     """
     複数レイヤー×複数トークンのAttention IG値を一度に計算（Captum版）
@@ -501,6 +519,9 @@ def _compute_attention_all_tokens_ig_vectorized_multi_layer_multi_token(
         baseline_method: ベースライン方法
         input_type: 入力タイプ ("z": 入力埋め込み, "v": Valueベクトル)
         use_direct_computation: 直接計算を使用するか（input_type="v"の場合のみ有効）
+        layer_input_embeddings: 層ごとの入力 {layer_idx: z^(l)}。input_type="z" で
+            input_is_layer_hidden のとき、層 l の IG はこの z^(l) の上で計算する。
+            複数層を渡すときは必須（全層に同じ input_embeddings を使うと層 1 以降が誤る）。
 
     Returns:
         Dict[layer_idx, Dict[token_idx, List[float]]]: 各レイヤー×トークンのIG値リスト
@@ -510,6 +531,18 @@ def _compute_attention_all_tokens_ig_vectorized_multi_layer_multi_token(
 
     if input_embeddings.dtype != torch.float32:
         input_embeddings = input_embeddings.float()
+
+    # fail-closed: ATT^(l) だけを微分する経路で、複数層に 1 つの入力を使い回さない
+    if (
+        input_type == "z"
+        and input_is_layer_hidden
+        and layer_input_embeddings is None
+        and len(set(layer_indices)) > 1
+    ):
+        raise ValueError(
+            "複数層の ATT IG（input_type='z', input_is_layer_hidden=True）には "
+            "layer_input_embeddings（層ごとの入力 hidden[l]）が必要です"
+        )
 
     # token_type_idsを準備（attention_maskと同じ形状でゼロ埋め）
     token_type_ids = torch.zeros_like(attention_mask)
@@ -656,6 +689,14 @@ def _compute_attention_all_tokens_ig_vectorized_multi_layer_multi_token(
         if not token_indices_for_layer:
             return (layer_idx, {}, None)
 
+        # 層 layer_idx の入力 z^(l)（与えられていなければ従来どおり共通の入力）
+        if layer_input_embeddings is not None:
+            layer_input = layer_input_embeddings[layer_idx]
+            if layer_input.dtype != torch.float32:
+                layer_input = layer_input.float()
+        else:
+            layer_input = input_embeddings
+
         # ログを削減（sentence情報は不要、詳細ログはdebugモードのみ）
         if debug:
             logger.debug(
@@ -668,7 +709,7 @@ def _compute_attention_all_tokens_ig_vectorized_multi_layer_multi_token(
         try:
             batch_results = _compute_batch_ig_for_same_layer_head(
                 bert_model=bert_model,
-                input_embeddings=input_embeddings,
+                input_embeddings=layer_input,
                 attention_mask=attention_mask,
                 token_type_ids=token_type_ids,
                 layer_idx=layer_idx,
@@ -715,7 +756,7 @@ def _compute_attention_all_tokens_ig_vectorized_multi_layer_multi_token(
                 try:
                     single_result = _compute_single_token_ig(
                         bert_model=bert_model,
-                        input_embeddings=input_embeddings,
+                        input_embeddings=layer_input,
                         attention_mask=attention_mask,
                         token_type_ids=token_type_ids,
                         layer_idx=layer_idx,
@@ -2064,16 +2105,33 @@ def compute_attention_ig_global_analysis_multi_layer_multi_token(
         if not layer_indices or not target_token_indices:
             return {}
 
-        # 最初のレイヤーで埋め込みを抽出（全レイヤーで同じ入力を使用）
+        # 各層 l の入力 z^(l) = hidden_states[l] を層ごとに取る（2026-12-06 修正）。
+        # 以前は hidden[layer_indices[0]] を 1 つだけ取って全層に渡していたため、
+        # 層を束ねて呼ぶと層 1 以降が hidden[0] の上で計算されていた（落とし穴 #34）。
         first_layer_idx = layer_indices[0]
 
-        input_embeddings, attention_mask, token_type_ids = _extract_embeddings_fast(
-            bert_model=bert_model,
-            inputs=inputs,
-            layer_idx=first_layer_idx,
-            debug=debug,
-            cached_hidden_states=cached_hidden_states,
-        )
+        if input_type == "z":
+            layer_input_embeddings, attention_mask, token_type_ids = (
+                _extract_layer_inputs(
+                    bert_model=bert_model,
+                    inputs=inputs,
+                    layer_indices=layer_indices,
+                    debug=debug,
+                    cached_hidden_states=cached_hidden_states,
+                )
+            )
+            input_embeddings = layer_input_embeddings[first_layer_idx]
+        else:
+            # input_type="v" は入力に位置埋め込みを足し直して層 0..l を通し直す経路なので、
+            # 従来どおり 1 つの入力を渡す。
+            layer_input_embeddings = None
+            input_embeddings, attention_mask, token_type_ids = _extract_embeddings_fast(
+                bert_model=bert_model,
+                inputs=inputs,
+                layer_idx=first_layer_idx,
+                debug=debug,
+                cached_hidden_states=cached_hidden_states,
+            )
 
         # 複数レイヤー×複数トークンを一度に処理
         layer_token_results = (
@@ -2088,6 +2146,7 @@ def compute_attention_ig_global_analysis_multi_layer_multi_token(
                 debug=debug,
                 baseline_method=baseline_method,
                 input_type=input_type,
+                layer_input_embeddings=layer_input_embeddings,
             )
         )
 
@@ -2229,6 +2288,51 @@ def _extract_embeddings_fast(
         logger.debug(f"⚡ マスク形状: {attention_mask.shape}")
 
     return input_embeddings, attention_mask, token_type_ids
+
+
+def _extract_layer_inputs(
+    bert_model: L.LightningModule,
+    inputs: Dict[str, torch.Tensor],
+    layer_indices: List[int],
+    debug: bool = False,
+    cached_hidden_states: Optional[Tuple] = None,
+) -> tuple:
+    """
+    各層 l の入力 z^(l) = hidden_states[l] を層ごとに取り出す。
+
+    層を束ねて ATT IG を計算するとき、全層に hidden[layer_indices[0]] を渡すと
+    層 1 以降が「hidden[0] に層 l の attention を当てた値」になる（落とし穴 #34）。
+    attention_mask・token_type_ids は先頭層を 1 層だけ取り出したときと同じものを返すので、
+    結果は 1 層ずつ（layer_indices=[l]）呼んだときと一致する。
+
+    Returns:
+        tuple: (Dict[layer_idx, input_embeddings], attention_mask, token_type_ids)
+    """
+    first_input, attention_mask, token_type_ids = _extract_embeddings_fast(
+        bert_model=bert_model,
+        inputs=inputs,
+        layer_idx=layer_indices[0],
+        debug=debug,
+        cached_hidden_states=cached_hidden_states,
+    )
+    layer_inputs = {layer_indices[0]: first_input}
+    rest = [l for l in layer_indices[1:] if l not in layer_inputs]
+    if rest and cached_hidden_states is None:
+        # 層ごとに forward し直さず、1 回の forward の hidden_states から取る
+        # （_extract_embeddings_fast のキャッシュなし経路と同じ呼び方）
+        with torch.no_grad():
+            cached_hidden_states = bert_model(
+                **inputs, output_hidden_states=True, output_attentions=False
+            ).hidden_states
+    for l in rest:
+        layer_inputs[l] = _extract_embeddings_fast(
+            bert_model=bert_model,
+            inputs=inputs,
+            layer_idx=l,
+            debug=debug,
+            cached_hidden_states=cached_hidden_states,
+        )[0]
+    return layer_inputs, attention_mask, token_type_ids
 
 
 def _extract_value_vectors(

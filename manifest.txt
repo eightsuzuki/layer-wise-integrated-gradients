@@ -29,6 +29,7 @@ test/test_layer_direct_ig.py
 test/test_layer_itb_zero_ratio.py
 test/test_layer_contribution_theory.py
 test/test_itb_self_contrib.py
+test/test_bert_attention_ig_multi_layer_inputs.py
 
 # Managed locally in release dir (not synced from monorepo):
 #   lig/, Dockerfile*, docker-compose*, scripts/ops/, MANIFEST.md
