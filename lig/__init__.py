@@ -13,7 +13,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 __all__ = ["explain", "describe_boundaries", "LIGConfig", "__version__"]
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 if TYPE_CHECKING:
     from lig.api import describe_boundaries as describe_boundaries

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "layer-wise-integrated-gradients"
-version = "0.1.0"
+version = "0.2.0"
 description = "Layer-wise Integrated Gradients (LIG) for within-layer flow analysis in Transformers"
 readme = "README.md"
 requires-python = ">=3.10"
